@@ -11,6 +11,8 @@ while your music plays.
 - **AutoEQ built in:** search over 6,000 headphones and add a preset in one click.
 - **Fair comparisons:** presets for the same headphones are matched in loudness, so the
   louder one doesn't win just for being louder.
+- **Blind tests:** compare two presets as A and B without knowing which is which, then see which
+  one you really prefer, and whether it could be luck.
 - **No gaps:** switch presets in the middle of a song, and flip between the last two with `P`.
 - **Presets for each pair:** keep a separate set for every pair of headphones you own.
 - **Full editor:** drag points on the graph or type exact values. Up to 16 peak, shelf, cut
@@ -19,7 +21,7 @@ while your music plays.
 - **Feels like Omarchy:** follows your theme and works from the keyboard.
 
 <p>
-<img src="assets/loudness.png" width="49%" alt="A preset marked as 4 dB louder than the others, with a Match levels button">
+<img src="assets/blind.png" width="49%" alt="A blind test, asking whether A or B sounds better">
 <img src="assets/editor.png" width="49%" alt="Editing a preset by dragging a point on its curve">
 </p>
 
@@ -37,6 +39,9 @@ It needs PipeWire, WirePlumber, Python 3 and `wl-clipboard`.
 2. Pick them from the list. You get an AutoEQ preset, and a **Flat** one to compare it with.
 3. Turn the EQ on with the switch at the top.
 4. Press `P` to flip between the two.
+
+Not sure which preset you prefer? Press **Blind test** and choose two of them. A and B
+are shuffled every round, and you can close the panel halfway to change the song.
 
 **Import** shows other AutoEQ presets for the same headphones, or takes a ParametricEQ file
 you've copied. The other shortcuts are listed at the bottom of the panel.

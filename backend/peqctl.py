@@ -25,6 +25,7 @@ import re
 import secrets
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -709,6 +710,18 @@ def set_live_controls(state: dict[str, Any]) -> bool:
     return result.returncode == 0
 
 
+def fall_silent(state: dict[str, Any], seconds: float = 0.7) -> None:
+    """Fade out and stay silent for a moment, with the EQ on."""
+    node = find_node()
+    if not node:
+        return
+    level = live_controls(state)["preamp:Mult"]
+    for part in (0.5, 0.2, 0.05, 0):
+        run(["pw-cli", "set-param", str(node["id"]), "Props", f'{{ params = [ "preamp:Mult" {fmt(level * part)} ] }}'], check=False)
+    set_bypass(True)
+    time.sleep(seconds)
+
+
 def set_bypass(enabled: bool) -> bool:
     node = find_node()
     if not node:
@@ -773,6 +786,18 @@ def apply_state(state: dict[str, Any], old_signature: str | None = None) -> str:
                 rollback_errors.append(f"WirePlumber rollback failed: {rollback_exc}")
         detail = f"; {'; '.join(rollback_errors)}" if rollback_errors else ""
         raise PeqError(f"{exc}{detail}") from exc
+
+
+def apply_from_silence(state: dict[str, Any], before: dict[str, Any], old_signature: str) -> str:
+    """Never leaves the sound off, even when stopped halfway."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    try:
+        fall_silent(before)
+        return apply_state(state, old_signature)
+    except BaseException:
+        set_live_controls(before)
+        set_bypass(before["enabled"])
+        raise
 
 
 def shell_entry_id(entry: Any) -> str:
@@ -1047,6 +1072,7 @@ def parser() -> argparse.ArgumentParser:
     preset_sub.add_parser("list")
     preset_apply = preset_sub.add_parser("apply")
     preset_apply.add_argument("name")
+    preset_apply.add_argument("--from-silence", action="store_true")
     preset_save = preset_sub.add_parser("save")
     preset_save.add_argument("name")
     preset_delete = preset_sub.add_parser("delete")
@@ -1202,10 +1228,15 @@ def main() -> int:
                 mode = apply_state(state)
             else:
                 previous_signature = topology_signature(state)
+                before = copy.deepcopy(state)
                 if not mutate(args, state):
                     return 0
                 state = sanitize_state(state)
-                mode = apply_state(state, previous_signature)
+                if getattr(args, "from_silence", False):
+                    state["enabled"] = True
+                    mode = apply_from_silence(state, before, previous_signature)
+                else:
+                    mode = apply_state(state, previous_signature)
                 save_state(state, state_directory_fd)
             payload = status_payload(state)
             payload["apply_mode"] = mode

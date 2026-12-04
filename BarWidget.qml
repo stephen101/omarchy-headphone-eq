@@ -52,8 +52,8 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "󰋍"
-    // An edit left open and unsaved shows in the highlight colour.
-    active: !!root.panel && root.panel.unsaved
+    // An unsaved edit or a blind test left open shows in the highlight colour.
+    active: !!root.panel && (root.panel.unsaved || root.panel.listening)
     activeColor: Commons.Color.accent
     dimmed: !!root.panel && root.panel.ready && !root.panel.eqOn && !root.panel.unsaved
     tooltipText: !root.panel || !root.panel.ready || root.opened ? ""

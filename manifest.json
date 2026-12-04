@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "stephen101.eq",
   "name": "Headphone EQ",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "stephen101",
   "description": "Parametric EQ for your headphones. Start from AutoEQ presets for over 6,000 models, then compare them at matched loudness without gaps in the music.",
   "kinds": [

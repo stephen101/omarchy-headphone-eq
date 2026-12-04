@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Eq.js" as Eq
+import "Blind.js" as Blind
 
 // Headphone EQ: a parametric EQ for PipeWire, as presets to switch, compare and
 // edit. Everything audible goes through backend/peqctl.py, which owns the state
@@ -236,7 +237,7 @@ Panel {
 
   // Say so when a change takes long enough to wonder about.
   property bool slow: false
-  onBusyChanged: if (!busy) { slow = false; rebuilding = false }
+  onBusyChanged: if (!busy) { slow = false; rebuilding = false; starting = false }
   Timer { interval: 500; running: root.busy; onTriggered: root.slow = true }
 
   function errorText(r) {
@@ -252,7 +253,7 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         // Overtaken by a change made meanwhile: read again after it.
-        if (root.holdReads) { root.stale = true; return }
+        if (root.holdReads || root.stale && root.eq) { root.stale = true; return }
         try { root.eq = JSON.parse(text) } catch (e) { root.eq = { ok: false, error: "unknown" } }
         root.settle()
       }
@@ -310,6 +311,7 @@ Panel {
       landOn = ""
     }
     if (resume) { resume = false; resumeEdit() }
+    if (startNext) { startNext = false; if (unmatched) notice = notice || strings.t("blind.unmatched"); else if (stage === "pick") runBlind() }
     if (created && opened && presetNamed(created)) {
       var name = created
       created = ""
@@ -362,7 +364,7 @@ Panel {
   property bool resume: false       // the panel reopened on a draft
   property int band: 0
   property bool deleteArmed: false
-  readonly property bool editing: draft !== null
+  readonly property bool editing: draft !== null && !blind
   readonly property var selectedBand: editing && band < draft.bands.length && !draft.bands[band].spare ? draft.bands[band] : null
   readonly property int filterCount: editing ? draft.bands.filter(function(b) { return !b.spare }).length : 0
   readonly property var draftCurve: editing ? Eq.curve(draft.bands, 97) : []
@@ -520,26 +522,202 @@ Panel {
   }
   function undoDelete() { deleted = ""; files(["restore"]) }
 
+  // ---- Blind test -------------------------------------------------------
+  //
+  // Presets play as A and B, and nothing on screen or on the bar says which is
+  // which until the end. A test carries on while the panel is closed, so the
+  // song can be changed halfway.
+
+  property var blind: null          // { stage: "pick" | "listen" | "result", names, … }
+  readonly property string stage: blind ? blind.stage : ""
+  onStageChanged: { stopArmed = false; notice = ""; clickLock.restart(); if (stage === "") cursor = -1 }
+  // The next screen's buttons can be where the last one's were: a double-click
+  // must not press both.
+  Timer { id: clickLock; interval: 400 }
+  // Each screen has its own panel: the open one writes the test down, the others
+  // follow. A test also outlives a restart of the shell.
+  property bool following: false
+  property string savedBlind: ""
+  onBlindChanged: {
+    var text = blind && blind.stage === "listen" ? JSON.stringify(blind) : ""
+    if (!following && text !== savedBlind) { savedBlind = text; blindFile.setText(text) }
+  }
+  FileView {
+    id: blindFile
+    path: root.statePath.replace("state.json", "blind.json")
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var text = blindFile.text()
+      if (root.opened || text === root.savedBlind) return
+      var found = null
+      try { found = text ? JSON.parse(text) : null } catch (e) { return }
+      root.savedBlind = text
+      root.following = true
+      root.blind = found
+      root.following = false
+      // The shell may have stopped in the silence before a round.
+      if (root.listening && !root.ready) root.peq("ensure", ["ensure"])
+    }
+  }
+  readonly property bool listening: stage === "listen"
+  readonly property int roundNo: listening ? blind.answers.length : 0
+  readonly property bool finished: listening && roundNo === blind.rounds.length
+  readonly property var round: listening ? blind.rounds[Math.min(roundNo, blind.rounds.length - 1)] : null
+  readonly property bool heardBoth: listening && !finished && !starting && !interrupted && blind.heard.a === true && blind.heard.b === true
+  readonly property var verdict: stage === "result" ? Blind.verdict(blind.names, blind.rounds, blind.answers) : null
+  // The presets listed: the headphones', or those tested, the favourite first.
+  readonly property var listed: verdict ? verdict.ranks.map(function(r) { return presetNamed(r.name) }).filter(function(p) { return p }) : userPresets
+  function setBlind(changes) { blind = Object.assign({}, blind, changes) }
+  onPresetsChanged: {
+    if (!ready || !blind || blind.names.every(function(n) { return presetNamed(n) })) return
+    var b = blind
+    blind = null
+    if (b.stage !== "listen") return
+    restoreSound(b)
+    if (opened) notice = strings.t("blind.gone"); else gone = true
+  }
+  property bool gone: false
+
+  function startBlind() {
+    if (!ready || busy) return
+    cursor = -1; hoverName = ""; deleted = ""; removing = false
+    notice = userPresets.length < 2 ? strings.t("blind.tooFew") : ""
+    if (notice) return
+    // The current preset and the one before it, or else the first two.
+    var names = [activeName, lastName].concat(userPresets.map(function(p) { return p.name }))
+      .filter(function(n, i, all) { return all.indexOf(n) === i && userPresets.some(function(p) { return p.name === n }) })
+    blind = { stage: "pick", names: names.slice(0, 2).reverse() }
+  }
+  // Two at a time: a third takes the place of the one ticked longest ago.
+  function choose(name) {
+    var names = blind.names
+    notice = ""
+    setBlind({ names: names.indexOf(name) >= 0 ? names.filter(function(n) { return n !== name }) : names.slice(-1).concat([name]) })
+  }
+  // A louder preset would have an advantage, so levels are matched first.
+  readonly property bool unmatched: stage === "pick" && blind.names.some(function(n) { var p = presetNamed(n); return p && (p.off !== 0 || p.gap) })
+  property bool startNext: false
+  // The curves of the two presets, the brighter one second.
+  readonly property var pair: preview && !(stage === "pick" && blind.names.indexOf(previewName) >= 0) ? null : verdict ? (listed.length === 2 ? [listed[1], listed[0]] : null)
+    : stage === "pick" && blind.names.length === 2 ? blind.names.map(presetNamed) : null
+  function runBlind() {
+    if (blind.names.length < 2 || busy) return
+    if (unmatched) { startNext = true; matchLevels(); return }
+    cursor = -1; hoverName = ""
+    blind = { stage: "listen", names: blind.names, rounds: Blind.plan(blind.names), answers: [], heard: {},
+              was: activeName, wasLast: lastName, wasOn: eqOn, kept: !presetNamed(activeName),
+              before: verdict ? Object.assign({}, blind, { before: null }) : null }
+    // Changes that belong to no preset are kept to come back to.
+    if (blind.kept) peq("keep", ["snapshot", "save", "A"])
+    hear("a", true)
+  }
+  // A new round starts from silence, so the change itself doesn't give away
+  // which preset is which. That turns the EQ on too.
+  property bool starting: false
+  property string hearNext: ""      // asked for before the sound was back
+  onStartingChanged: {
+    if (starting || !listening) return
+    var next = hearNext
+    hearNext = ""
+    hear(next || blind.side, false, !next)
+  }
+  function hear(side, fresh, playing) {
+    var p = presetNamed(round[side])
+    if (!p) return
+    if (fresh) {
+      hearNext = ""
+      setBlind({ side: side })
+      eq = Object.assign({}, eq, { preset: p.name, curve: p.curve, preamp: p.preamp, enabled: true })
+      peq("round", ["preset", "apply", p.name, "--from-silence"])
+      starting = true
+      return
+    }
+    if (starting) { hearNext = side === blind.side ? "" : side; return }
+    var heard = Object.assign({}, blind.heard)
+    heard[side] = true
+    setBlind({ side: side, heard: heard })
+    if (playing) return
+    if (!eqOn) setEnabled(true)
+    apply(p.name)
+  }
+  // Something else changed the sound: neither A nor B is playing.
+  readonly property bool interrupted: listening && !starting && !(eqOn && activeName === round[blind.side])
+  readonly property string blindPrompt: !listening ? "" : strings.t(interrupted ? "blind.interrupted" : finished ? "blind.finished"
+    : blind.heard.a && blind.heard.b ? (starting ? "blind.undone" : "blind.ask") : blind.heard.b ? "blind.nowA" : roundNo === 0 ? "blind.first" : "blind.next")
+  function answer(side) {           // "a", "b", or "" for can't tell
+    if (!heardBoth) return
+    setBlind({ answers: blind.answers.concat([side]), heard: {} })
+    if (finished) clickLock.restart(); else hear("a", true)
+  }
+  property real undoneAt: 0
+  function undoAnswer() {
+    // One at a time, however long the key is held.
+    var again = Date.now() - undoneAt < 400
+    undoneAt = Date.now()
+    if (!roundNo || again) return
+    setBlind({ answers: blind.answers.slice(0, -1), heard: { a: true, b: true } })
+    hear("a", true)
+  }
+  // Stopping early can't be undone, so it asks first.
+  property bool stopArmed: false
+  Timer { interval: 4000; running: root.stopArmed; onTriggered: root.stopArmed = false }
+  function stopBlind() {
+    if (starting && !roundNo) return      // a second click on Start
+    if (roundNo && !finished && !stopArmed) { stopArmed = true; armedAt = Date.now(); return }
+    var held = stopArmed && Date.now() - armedAt < 600
+    armedAt = Date.now()
+    if (held) return
+    var b = blind
+    if (roundNo) setBlind({ stage: "result", before: null, at: Date.now() })
+    else blind = b.before || null
+    restoreSound(b)
+    focusKeys()
+  }
+  // Back to what was playing before the test.
+  function restoreSound(b) {
+    if (presetNamed(b.was)) apply(b.was)
+    else if (b.kept) peq("apply", ["snapshot", "apply", "A"])
+    else apply(b.names.find(function(n) { return presetNamed(n) }) || "")
+    lastName = b.wasLast
+    if (!b.wasOn) setEnabled(false)
+  }
+  readonly property string favourite: verdict && (verdict.sure === "clear" || verdict.sure === "lean") ? verdict.ranks[0].name : ""
+  readonly property bool canUse: favourite !== "" && (favourite !== activeName || !eqOn)
+  function useFavourite() {
+    if (!canUse) return
+    if (!eqOn) setEnabled(true)
+    apply(favourite)
+    blind = null
+  }
+  readonly property string blindTitle: stage === "pick" ? strings.t("blind.titleFor").arg(headphones) : !verdict ? strings.t("blind.title")
+    : favourite ? strings.t("blind." + verdict.sure).arg(listed.length ? listed[0].label : "") : strings.t("blind." + verdict.sure)
+  readonly property string blindDetail: stage === "pick" ? strings.t("blind.pick")
+    : !verdict ? roundText : strings.t("blind." + verdict.sure + "Why")
+      + (verdict.same && ["alike", "rare", "few"].indexOf(verdict.sure) < 0 ? " " + strings.tn("blind.unsure", verdict.same).arg(Commons.I18n.formatNumber(verdict.same)) : "")
+
   // ---- Preview and cursor -----------------------------------------------
 
   property string hoverName: ""
   property int cursor: -1
-  readonly property string cursorName: cursor >= 0 && cursor < userPresets.length ? userPresets[cursor].name : ""
+  readonly property string cursorName: cursor >= 0 && cursor < listed.length ? listed[cursor].name : ""
   readonly property string previewName: hoverName || cursorName
   readonly property var preview: previewName && previewName !== activeName ? presetNamed(previewName) : null
 
   function moveCursor(dx, dy) {
     if (editing) { keyBand(dx, dy); return }
-    if (dx) { stepHeadphones(dx); return }
-    if (!userPresets.length) return
+    if (listening) { if (dx) hear(dx < 0 ? "a" : "b"); return }
+    if (dx) { if (!blind) stepHeadphones(dx); return }
+    if (!listed.length) return
     hoverName = ""
     if (cursor < 0) {
       var at = 0
-      for (var i = 0; i < userPresets.length; i++) if (userPresets[i].name === activeName) at = i
+      for (var i = 0; i < listed.length; i++) if (listed[i].name === activeName) at = i
       cursor = at
       return
     }
-    cursor = Math.max(0, Math.min(userPresets.length - 1, cursor + dy))
+    cursor = Math.max(0, Math.min(listed.length - 1, cursor + dy))
   }
 
   // ---- Lifecycle --------------------------------------------------------
@@ -552,11 +730,13 @@ Panel {
     renaming = ""
     naming = ""
     removing = false
-    notice = ""
+    notice = gone ? strings.t("blind.gone") : ""
+    gone = false
     deleteArmed = false
     deleted = ""
     typed = ""
     fresh = ""
+    if (stage === "result" && Date.now() - blind.at > 600000) blind = null
     resume = unsaved
     root.controller.show()
     refresh()
@@ -564,10 +744,11 @@ Panel {
   function close() {
     hoverName = ""; renaming = ""; naming = ""
     if (editing && !unsaved) draft = null
+    if (stage === "pick") blind = null
     root.controller.hide()
   }
   // Esc leaves an untouched edit for the list, and otherwise closes the panel.
-  function back() { if (removing) removing = false; else if (editing && !unsaved) { draft = null; focusKeys() } else close() }
+  function back() { if (removing) removing = false; else if (stage === "pick") blind = null; else if (editing && !unsaved) { draft = null; focusKeys() } else close() }
   function toggle() { if (root.opened) close(); else show() }
   function switchPanel(direction) {
     if (root.bar && typeof root.bar.switchPanelFrom === "function")
@@ -632,10 +813,12 @@ Panel {
     - Style.space(deleted !== "" || notice !== "" ? 415 : 365)) / (Style.space(38) + cardGap)))
   readonly property int userShown: Math.min(listRows, rowsFit)
 
-  readonly property string barTooltip: unsaved ? strings.t("bar.unsaved").arg(titleOf(draft)) : ready ? strings.t(eqOn ? "bar.on" : "bar.off").arg(heroTitle) : ""
+  readonly property string barTooltip: listening ? strings.t("bar.blind").arg(roundText) : unsaved ? strings.t("bar.unsaved").arg(titleOf(draft)) : ready ? strings.t(eqOn ? "bar.on" : "bar.off").arg(heroTitle) : ""
 
+  readonly property string roundText: listening ? strings.t("blind.round").arg(Commons.I18n.formatNumber(Math.min(roundNo + 1, blind.rounds.length))).arg(Commons.I18n.formatNumber(blind.rounds.length)) : ""
   readonly property string meta: {
     if (!ready) return ""
+    if (blind) return blindDetail
     if (slow && (!editing || rebuilding)) return strings.t("meta.applying")
     if (editing) return strings.t(!eqOn ? "meta.editingOff" : tooLoud ? "meta.editingLoud" : unsaved ? "meta.editingUnsaved" : "meta.editing")
     if (!eq.enabled) return strings.t("meta.off")
@@ -684,7 +867,10 @@ Panel {
   component PresetRow: Rectangle {
     id: card
     required property var preset
-    readonly property bool active: preset.name === root.activeName
+    readonly property bool current: preset.name === root.activeName
+    readonly property bool active: root.stage === "pick" ? chosen : root.verdict ? preset.name === root.favourite : current
+    readonly property bool chosen: root.stage === "pick" && root.blind.names.indexOf(preset.name) >= 0
+    readonly property var rank: root.verdict ? root.verdict.ranks.find(function(r) { return r.name === preset.name }) : null
     readonly property bool hot: cardHover.hovered || root.cursorName === preset.name
     readonly property bool renaming: root.renaming === preset.name
 
@@ -708,7 +894,28 @@ Panel {
       anchors.fill: parent
       enabled: !card.renaming
       cursorShape: Qt.PointingHandCursor
-      onClicked: root.apply(card.preset.name)
+      onClicked: if (root.stage === "pick") root.choose(card.preset.name); else root.apply(card.preset.name)
+    }
+
+    Label {
+      id: tick
+      visible: root.stage === "pick"
+      anchors.left: parent.left
+      anchors.leftMargin: root.gutter
+      anchors.verticalCenter: parent.verticalCenter
+      text: card.chosen ? "󰄲" : "󰄱"
+      color: card.chosen ? root.accent : root.dim
+      font.pixelSize: Style.font.icon
+    }
+    Label {
+      id: tally
+      visible: !!card.rank && card.rank.met > 0
+      anchors.right: parent.right
+      anchors.rightMargin: root.gutter
+      anchors.verticalCenter: parent.verticalCenter
+      text: card.rank ? strings.t(card.current ? "blind.tallyCurrent" : "blind.tally").arg(Commons.I18n.formatNumber(card.rank.picked)).arg(Commons.I18n.formatNumber(card.rank.met)) : ""
+      color: root.fg
+      font.pixelSize: Style.font.bodySmall
     }
 
     readonly property bool off: preset.user && (preset.off !== 0 || preset.gap)
@@ -716,9 +923,9 @@ Panel {
     Label {
       id: nameLabel
       visible: !card.renaming
-      anchors.left: parent.left
-      anchors.leftMargin: root.gutter
-      width: Math.min(implicitWidth, actions.x - root.gutter - Style.spacing.lg - (card.off ? mark.width + Style.spacing.lg : 0))
+      anchors.left: tick.visible ? tick.right : parent.left
+      anchors.leftMargin: tick.visible ? Style.spacing.lg : root.gutter
+      width: Math.min(implicitWidth, (tally.visible ? tally.x : actions.x) - root.gutter - Style.spacing.lg - (card.off ? mark.width + Style.spacing.lg : 0))
       anchors.verticalCenter: parent.verticalCenter
       text: card.preset.label
       font.bold: card.active
@@ -761,7 +968,7 @@ Panel {
       anchors.right: mini.left
       anchors.rightMargin: Style.spacing.lg
       anchors.verticalCenter: parent.verticalCenter
-      visible: card.preset.user && !card.renaming
+      visible: card.preset.user && !card.renaming && !root.blind
       opacity: card.hot || card.active ? 1 : 0
       PanelActionButton {
         iconText: "󰆏"
@@ -791,6 +998,7 @@ Panel {
 
     Curve {
       id: mini
+      visible: !root.verdict      // both are in the graph
       anchors.right: parent.right
       anchors.rightMargin: root.gutter
       anchors.verticalCenter: parent.verticalCenter
@@ -803,7 +1011,8 @@ Panel {
       lineWidth: 1.25
     }
 
-    Accessible.role: Accessible.Button
+    Accessible.role: root.stage === "pick" ? Accessible.CheckBox : Accessible.Button
+    Accessible.checked: chosen
     Accessible.name: preset.label
   }
 
@@ -839,6 +1048,40 @@ Panel {
         PresetRow { required property var modelData; preset: modelData }
       }
     }
+  }
+
+  // One side of a blind test: click to hear it.
+  component Side: Rectangle {
+    id: sideCard
+    required property string side
+    readonly property bool playing: root.listening && root.blind.side === side && !root.interrupted
+    height: Style.space(112)
+    radius: Style.cornerRadius
+    color: root.fill(playing ? root.fillPicked : sideHover.hovered ? root.fillRest + root.fillLift : root.fillRest)
+    border.width: playing ? 1 : 0
+    border.color: root.accent
+    HoverHandler { id: sideHover; cursorShape: Qt.PointingHandCursor }
+    TapHandler { onTapped: root.hear(sideCard.side) }
+    Column {
+      anchors.centerIn: parent
+      spacing: Style.spacing.sm
+      Label {
+        anchors.horizontalCenter: parent.horizontalCenter
+        text: sideCard.side.toUpperCase()
+        color: sideCard.playing ? root.accent : root.fg
+        font.pixelSize: Style.font.displayLarge
+        font.bold: true
+      }
+      Label {
+        anchors.horizontalCenter: parent.horizontalCenter
+        text: strings.t(root.hearNext === sideCard.side ? "blind.queued" : sideCard.playing && root.starting ? "blind.starting" : sideCard.playing ? "blind.playing" : "blind.listen")
+        color: root.fg
+        font.pixelSize: Style.font.bodySmall
+      }
+    }
+    Accessible.role: Accessible.RadioButton
+    Accessible.checked: playing
+    Accessible.name: side.toUpperCase()
   }
 
   component ActionButton: Button {
@@ -910,21 +1153,46 @@ Panel {
       anchors.fill: parent
       onCloseRequested: root.back()
       onTabRequested: function(direction) {
-        if (root.editing) fields.focusFrom(direction > 0 ? 0 : 4, direction)
+        if (root.listening) root.hear(root.blind.side === "a" ? "b" : "a")
+        else if (root.editing) fields.focusFrom(direction > 0 ? 0 : 4, direction)
         else root.switchPanel(direction)
       }
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
       // A text field has the keys while it's being typed in.
       blocked: root.renaming !== "" || (Window.activeFocusItem !== null && Window.activeFocusItem !== this)
-      onReturnRequested: if (root.editing) root.saveEdit()
+      // Enter asks to activate too, so what it did here isn't done twice.
+      property bool entered: false
+      onReturnRequested: {
+        if (root.editing) root.saveEdit()
+        else if (root.blind && root.stage !== "pick" && clickLock.running) { entered = true; clickLock.restart() }
+        else if (root.listening) { entered = true; if (root.finished) root.stopBlind(); else if (!root.interrupted) root.answer(root.blind.side) }
+        else if (root.stage === "pick") { entered = true; root.runBlind() }
+      }
       onDeleteRequested: if (root.editing) root.removeBand()
       onActivateRequested: {
-        if (root.editing) { if (root.selectedBand) root.changeBand({ enabled: !root.selectedBand.enabled }) }
+        if (entered) { entered = false; return }
+        if (root.listening) root.hear(root.blind.side === "a" ? "b" : "a")
+        else if (root.stage === "pick") { if (root.cursorName) root.choose(root.cursorName) }
+        else if (root.editing) { if (root.selectedBand) root.changeBand({ enabled: !root.selectedBand.enabled }) }
         else if (root.cursorName) root.apply(root.cursorName)
       }
       onTextKey: function(text, modifiers) {
         var k = text.toLowerCase(), name = root.previewName || root.activeName
-        if (k === "o") root.setEnabled(!root.eqOn)
+        if (clickLock.running && !(root.listening && (k === "a" || k === "b"))) { clickLock.restart(); return }
+        if (root.listening) {
+          if (k === "a" || k === "b") root.hear(k)
+          else if (k === "n") root.answer("")
+          else if (k === "u") root.undoAnswer()
+          else if (k === "s") root.stopBlind()
+          return
+        }
+        if (k === "o" && root.stage !== "pick") root.setEnabled(!root.eqOn)
+        if (root.blind) {
+          if (root.verdict && k === "t") root.runBlind()
+          else if (root.verdict && k === "d") root.blind = null
+          else if (k === "f") root.useFavourite()
+          return
+        }
         if (root.editing) {
           if (k === "+" || k === "=") root.addBand(Eq.gap(root.draft.bands), 0)
           else if (k === "t" && root.selectedBand) typeField.open()
@@ -934,11 +1202,13 @@ Panel {
         else if (k === "e") root.startEdit(name)
         else if (k === "d") root.duplicate(name)
         else if (k === "p") root.flip()
+        else if (k === "b") root.startBlind()
         else if (k === "n") root.newPreset()
         else if (k === "i") root.importPreset()
         else if (k === "m") root.matchLevels()
       }
 
+      MouseArea { anchors.fill: parent; z: 1; visible: clickLock.running }
       Column {
         id: body
         width: parent.width
@@ -991,16 +1261,20 @@ Panel {
             spacing: Style.space(2)
             Label {
               width: parent.width
-              text: root.editing ? root.titleOf(root.draft) : root.heroTitle
+              text: root.blind ? root.blindTitle : root.editing ? root.titleOf(root.draft) : root.heroTitle
               color: root.eqOn ? root.accent : root.fg
               font.pixelSize: Style.font.title
               font.bold: true
-              elide: Text.ElideMiddle
+              elide: root.blind ? Text.ElideRight : Text.ElideMiddle
+              wrapMode: root.blind ? Text.Wrap : Text.NoWrap
+              maximumLineCount: root.blind ? 2 : 1
             }
             Label {
               width: parent.width
               text: root.meta
-              color: root.eqOn && (root.editing ? root.tooLoud : root.eq.clipping) ? root.urgentColor : root.dim
+              wrapMode: root.blind ? Text.Wrap : Text.NoWrap
+              maximumLineCount: root.blind ? 2 : 1
+              color: root.eqOn && !root.blind && (root.editing ? root.tooLoud : root.eq.clipping) ? root.urgentColor : root.dim
               font.pixelSize: Style.font.caption
               font.bold: true
             }
@@ -1010,6 +1284,7 @@ Panel {
           // decide the kit's "on" colour, and most leave it the text colour.
           BorderSurface {
             id: heroSwitch
+            visible: !root.blind || root.verdict !== null      // A and B need the EQ on
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             implicitHeight: Math.max(22, Math.round(Style.spacing.controlHeight * 0.55))
@@ -1051,7 +1326,7 @@ Panel {
         }
 
         Item {
-          visible: root.deleted !== "" && !root.editing
+          visible: root.deleted !== "" && !root.editing && !root.blind
           width: parent.width
           implicitHeight: undoButton.implicitHeight
           Label {
@@ -1069,14 +1344,71 @@ Panel {
           }
         }
 
+        // A blind test under way: hear both, then choose.
         Column {
-          visible: root.ready && !root.editing
+          visible: root.listening
+          width: parent.width
+          spacing: Style.spacing.panelGap
+          Rectangle {
+            width: parent.width
+            height: Style.space(3)
+            color: root.fill(root.fillPicked)
+            Rectangle {
+              width: root.listening ? parent.width * root.roundNo / root.blind.rounds.length : 0
+              height: parent.height
+              color: root.accent
+              Behavior on width { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+            }
+          }
+          Label {
+            width: parent.width
+            text: root.blindPrompt
+          }
+          Row {
+            id: sides
+            width: parent.width
+            spacing: root.cardGap
+            Side { side: "a"; width: (sides.width - sides.spacing) / 2 }
+            Side { side: "b"; width: (sides.width - sides.spacing) / 2 }
+          }
+          Row {
+            id: answers
+            visible: !root.finished
+            width: parent.width
+            spacing: root.cardGap
+            readonly property real third: (width - spacing * 2) / 3
+            ActionButton { width: answers.third; enabled: root.heardBoth; foreground: enabled ? root.accent : root.fg; text: strings.t("blind.better").arg("A"); onClicked: root.answer("a") }
+            ActionButton { width: answers.third; enabled: root.heardBoth; foreground: enabled ? root.accent : root.fg; text: strings.t("blind.same"); onClicked: root.answer("") }
+            ActionButton { width: answers.third; enabled: root.heardBoth; foreground: enabled ? root.accent : root.fg; text: strings.t("blind.better").arg("B"); onClicked: root.answer("b") }
+          }
+          Item {
+            width: parent.width
+            implicitHeight: stopButton.implicitHeight
+            ActionButton {
+              visible: root.roundNo > 0
+              text: strings.t("blind.undo")
+              foreground: root.dim
+              onClicked: root.undoAnswer()
+            }
+            ActionButton {
+              id: stopButton
+              enabled: !root.starting || root.roundNo > 0
+              anchors.right: parent.right
+              text: strings.t(root.finished ? "blind.results" : root.stopArmed ? "blind.stopSure" : "blind.stop")
+              foreground: root.finished ? root.accent : root.stopArmed ? root.urgentColor : root.dim
+              onClicked: root.stopBlind()
+            }
+          }
+        }
+
+        Column {
+          visible: root.ready && !root.editing && !root.listening
           width: parent.width
           spacing: Style.spacing.lg
 
           // Which headphones.
           Flow {
-            visible: root.naming === "" && !root.removing
+            visible: root.naming === "" && !root.removing && !root.blind
             width: parent.width
             spacing: Style.spacing.md
             Repeater {
@@ -1254,7 +1586,7 @@ Panel {
               text: root.eqOn ? strings.t("hp.emptyOn").arg(root.heroTitle) : strings.t("hp.empty")
               color: root.dim
             }
-            PresetList { id: userList; visible: !root.searching; rows: root.userPresets; held: root.listRows; shown: root.userShown }
+            PresetList { id: userList; visible: !root.searching; rows: root.listed; held: root.verdict ? rows.length : root.listRows; shown: root.userShown }
           }
 
           // Under the list: add to it, and put it right when it's out of balance.
@@ -1262,20 +1594,52 @@ Panel {
             visible: root.naming !== ""
             width: parent.width
             implicitHeight: newButton.implicitHeight
-            ActionButton {
-              enabled: root.naming === "import" || root.query.trim() !== ""
-              text: strings.t(root.naming === "import" ? "import.paste" : root.naming === "hp-rename" ? "hp.renameButton" : "hp.addPlain")
-              tooltipText: root.naming === "import" ? strings.t("import.pasteTip") : ""
-              onClicked: if (root.naming === "import") root.paste(); else root.endNaming(root.query)
-            }
-            ActionButton {
+            Row {
               anchors.right: parent.right
-              text: strings.t("edit.discard")
-              onClicked: root.endNaming("")
+              spacing: Style.spacing.md
+              ActionButton { text: strings.t("edit.discard"); onClicked: root.endNaming("") }
+              ActionButton {
+                enabled: root.naming === "import" || root.query.trim() !== ""
+                text: strings.t(root.naming === "import" ? "import.paste" : root.naming === "hp-rename" ? "hp.renameButton" : "hp.addPlain")
+                tooltipText: root.naming === "import" ? strings.t("import.pasteTip") : ""
+                onClicked: if (root.naming === "import") root.paste(); else root.endNaming(root.query)
+              }
             }
           }
           Item {
-            visible: root.naming === ""
+            visible: root.stage === "pick" || root.stage === "result"
+            width: parent.width
+            implicitHeight: newButton.implicitHeight
+            ActionButton {
+              visible: root.stage === "result"
+              enabled: !root.busy
+              text: strings.t("blind.again")
+              onClicked: root.runBlind()
+            }
+            Row {
+              anchors.right: parent.right
+              spacing: Style.spacing.md
+              ActionButton {
+                text: strings.t(root.stage === "pick" ? "edit.discard" : root.canUse && root.favourite !== root.activeName ? "blind.keep" : "blind.done")
+                onClicked: root.blind = null
+              }
+              ActionButton {
+                visible: root.stage === "pick"
+                enabled: root.stage === "pick" && root.blind.names.length > 1 && !root.busy
+                text: root.startNext ? strings.t("blind.matching") : root.stage === "pick" && root.blind.names.length < 2 ? strings.t("blind.more") : strings.t(root.unmatched ? (root.eqOn ? "blind.match" : "blind.matchOn") : root.eqOn ? "blind.start" : "blind.startOn").arg(Commons.I18n.formatNumber(Blind.rounds))
+                foreground: root.accent
+                onClicked: root.runBlind()
+              }
+              ActionButton {
+                visible: root.canUse
+                text: strings.t(root.eqOn ? "blind.use" : "blind.useOn")
+                foreground: root.accent
+                onClicked: root.useFavourite()
+              }
+            }
+          }
+          Item {
+            visible: root.naming === "" && !root.blind
             width: parent.width
             implicitHeight: newButton.implicitHeight
             ActionButton {
@@ -1286,6 +1650,7 @@ Panel {
               onClicked: root.newPreset()
             }
             ActionButton {
+              id: importButton
               anchors.left: newButton.right
               anchors.leftMargin: Style.spacing.md
               text: strings.t("import.button")
@@ -1293,22 +1658,24 @@ Panel {
               tooltipText: strings.t("import.tip")
               onClicked: root.importPreset()
             }
+            ActionButton {
+              anchors.left: importButton.right
+              anchors.leftMargin: Style.spacing.md
+              text: strings.t("blind.title")
+              iconText: "󰈉"
+              tooltipText: strings.t("blind.tip")
+              onClicked: root.startBlind()
+            }
             Row {
               visible: root.offCount > 0
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.spacing.lg
-              Label {
-                anchors.verticalCenter: parent.verticalCenter
-                text: strings.tn("match.count", root.offCount).arg(Commons.I18n.formatNumber(root.offCount))
-                color: root.dim
-                font.pixelSize: Style.font.bodySmall
-              }
               Hint {
                 anchors.verticalCenter: parent.verticalCenter
                 text: "󰋽"
                 color: root.dim
-                tip: strings.t("match.help")
+                tip: strings.tn("match.count", root.offCount).arg(Commons.I18n.formatNumber(root.offCount)) + ". " + strings.t("match.help")
               }
               ActionButton { text: strings.t("match.button"); onClicked: root.matchLevels() }
             }
@@ -1319,11 +1686,11 @@ Panel {
         // over what's saved, with a point per band to drag.
         Item {
           id: graph
-          visible: root.ready
+          visible: root.ready && !root.listening
           width: parent.width
           height: Style.space(root.editing ? 220 : 150) + legend.height
           readonly property var saved: root.editing ? root.presetNamed(root.draft.name) : null
-          readonly property bool comparing: root.editing || !!root.preview
+          readonly property bool comparing: root.editing || !!root.preview || !!root.pair
 
           Curve {
             id: plot
@@ -1333,10 +1700,10 @@ Panel {
             headroom: legend.height
             fontFamily: root.family
             foreground: root.fg
-            values: root.editing ? root.draftCurve : root.preview ? root.preview.curve : root.ready ? root.eq.curve : []
-            compare: root.editing ? (graph.saved ? graph.saved.curve : null) : root.preview && root.ready ? root.eq.curve : null
+            values: root.editing ? root.draftCurve : root.pair ? root.pair[1].curve : root.preview ? root.preview.curve : root.ready ? root.eq.curve : []
+            compare: root.editing ? (graph.saved ? graph.saved.curve : null) : root.pair ? root.pair[0].curve : root.preview && root.ready ? root.eq.curve : null
             extra: root.editing && root.selectedBand ? Eq.curve([root.selectedBand], 97) : null
-            lineColor: root.eqOn || root.preview || root.editing ? root.accent : root.dim
+            lineColor: root.eqOn || root.preview || root.pair || root.editing ? root.accent : root.dim
             lineWidth: 2
           }
 
@@ -1348,7 +1715,8 @@ Panel {
             anchors.rightMargin: Style.space(4)
             spacing: Style.spacing.xxl
             Label {
-              text: "━ " + (root.editing ? strings.t(root.unsaved ? "legend.edited" : "legend.saved") : root.preview ? root.preview.label : "")
+              width: Math.min(implicitWidth, graph.width * 0.45)
+              text: "━ " + (root.editing ? strings.t(root.unsaved ? "legend.edited" : "legend.saved") : root.pair ? root.pair[1].label : root.preview ? root.preview.label : "")
               color: root.accent
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -1362,7 +1730,8 @@ Panel {
             }
             Label {
               visible: !root.editing || root.unsaved
-              text: "━ " + strings.t(root.editing ? "legend.saved" : "legend.current")
+              width: Math.min(implicitWidth, graph.width * 0.45)
+              text: "━ " + (root.pair ? root.pair[0].label : strings.t(root.editing ? "legend.saved" : "legend.current"))
               color: root.dim
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -1427,7 +1796,7 @@ Panel {
           onImplicitHeightChanged: tallest = Math.max(tallest, implicitHeight)
           height: tallest
           visible: root.ready && !root.editing
-          keys: strings.t(root.removing ? "keys.remove" : root.naming === "" ? "keys.list" : root.naming === "hp-rename" ? "keys.rename" : "keys.search")
+          keys: strings.t(root.finished ? "keys.finished" : root.listening ? (root.roundNo ? "keys.blind" : "keys.blindFirst") : root.stage === "pick" ? "keys.pick" : root.canUse ? "keys.favourite" : root.verdict ? "keys.result" : root.removing ? "keys.remove" : root.naming === "" ? "keys.list" : root.naming === "hp-rename" ? "keys.rename" : "keys.search")
         }
 
         Row {
